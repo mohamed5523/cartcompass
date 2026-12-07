@@ -23,6 +23,7 @@ RAW_FILE = ROOT / 'data' / 'raw' / 'Online Retail.xlsx'
 CSV_COPY = ROOT / 'data' / 'online_retail.csv'
 OUTPUTS = ROOT / 'outputs'
 FIGURES = ROOT / 'figures'
+AI_DIR = ROOT / 'ai'
 SEED = 42
 K_RANGE = range(3, 9)
 MAX_CAMPAIGNS = 5
@@ -542,3 +543,128 @@ log_decision('Migration check', f'Earlier snapshot {early_snapshot.date()} ({MIG
              'final one); pipeline and k-means fitted on the earlier RFM only and applied unchanged to the final RFM',
              'Anything learned at the later date would leak information from the future. New customers have no earlier '
              'segment, so they are reported apart from the migration table.')
+
+# 10. Outputs
+segment_names = profiles['name']
+customer_segments = rfm.assign(segment=segments, segment_name=segment_names.reindex(segments).values,
+                               is_unusual=unusual.astype(int), silhouette=sil.round(6))
+customer_segments.to_csv(OUTPUTS / 'customer_segments.csv')
+profiles.round(6).to_csv(OUTPUTS / 'segment_profiles.csv')
+cleaning.to_csv(OUTPUTS / 'cleaning_counts.csv', index=False)
+print('\nSaved outputs/rfm_features.csv, customer_segments.csv, segment_profiles.csv and the figures')
+
+# 11. AI draft check: every sentence becomes a test against segment_profiles.csv
+print('\n=== 11. AI draft verification ===')
+P = profiles
+shared = P[['name', 'customers', 'share_pct'] + [f'median_{c}' for c in RFM] + [f'{c}_vs_overall' for c in RFM]]
+shared_md = md_table(shared.reset_index().round(2))
+overall_md = ', '.join(f'{c} {overall[c]:,.2f}' for c in RFM)
+
+
+def claim(column, supported, number, reason=''):
+    return {'column': column, 'verdict': 'SUPPORTED' if supported else 'REMOVED', 'number': number, 'reason': reason}
+
+
+second_spend = P['median_monetary'].drop(1).max()
+checks = {
+    'These are your most valuable customers, with the highest median spend of the four segments.':
+        claim('median_monetary', P['median_monetary'].idxmax() == 1,
+              f"{P.loc[1, 'median_monetary']:,.2f} vs next highest {second_spend:,.2f}"),
+    'Their median customer last bought 9 days before the snapshot and placed 10 orders.':
+        claim('median_recency, median_frequency', P.loc[1, 'median_recency'] == 9 and P.loc[1, 'median_frequency'] == 10,
+              f"{P.loc[1, 'median_recency']:.0f} days, {P.loc[1, 'median_frequency']:.0f} invoices"),
+    'They spend £3,550.70, about 5.4 times the typical customer.':
+        claim('median_monetary, monetary_vs_overall', P.loc[1, 'median_monetary'] == 3550.70
+              and round(P.loc[1, 'monetary_vs_overall'], 1) == 5.4,
+              f"median {P.loc[1, 'median_monetary']:,.2f} (middle half {spread_by_segment.loc[1, ('monetary', 0.25)]:,.2f} "
+              f"to {spread_by_segment.loc[1, ('monetary', 0.75)]:,.2f}), ratio {P.loc[1, 'monetary_vs_overall']:.2f}",
+              'Read as the typical (median) customer of the segment against the typical customer overall'),
+    'They are highly loyal to the brand.':
+        claim('median_frequency', False, f"{P.loc[1, 'median_frequency']:.0f} invoices",
+              'Repeat purchases are not a measure of loyalty or attitude; the data has no such column'),
+    'They will respond well to exclusive previews of new ranges.':
+        claim('median_frequency, median_recency', False,
+              f"{P.loc[1, 'median_frequency']:.0f} invoices, {P.loc[1, 'median_recency']:.0f} days",
+              'Past purchases do not show how anyone will respond to a campaign; there is no campaign data'),
+    'This is a steady group of 1,172 customers, 27.2% of the base.':
+        claim('customers, share_pct', P.loc[2, 'customers'] == 1172 and round(P.loc[2, 'share_pct'], 1) == 27.2,
+              f"{P.loc[2, 'customers']:,} customers, {P.loc[2, 'share_pct']:.4f}%",
+              'The share is 27.1% to one decimal, not 27.2%, and no column measures "steady"'),
+    'They place a median of 4 orders and spend £1,329.11, about twice the typical customer.':
+        claim('median_frequency, median_monetary, monetary_vs_overall', P.loc[2, 'median_frequency'] == 4
+              and P.loc[2, 'median_monetary'] == 1329.11 and round(P.loc[2, 'monetary_vs_overall']) == 2,
+              f"{P.loc[2, 'median_frequency']:.0f} invoices, {P.loc[2, 'median_monetary']:,.2f}, "
+              f"ratio {P.loc[2, 'monetary_vs_overall']:.2f}"),
+    "Their last order was 52 days ago, close to the typical customer's 51 days.":
+        claim('median_recency, recency_vs_overall', P.loc[2, 'median_recency'] == 52 and overall['recency'] == 51,
+              f"median {P.loc[2, 'median_recency']:.0f} vs {overall['recency']:.0f} days, ratio "
+              f"{P.loc[2, 'recency_vs_overall']:.2f}",
+              'Read as the typical customer of the segment against the typical customer'),
+    'Most of them are small businesses that restock regularly.':
+        claim('median_frequency', False, f"{P.loc[2, 'median_frequency']:.0f} invoices",
+              'The data has no customer type and no purchase-interval column'),
+    'They are at risk of churning in the next quarter.':
+        claim('recency_vs_overall', False, f"{P.loc[2, 'recency_vs_overall']:.2f}",
+              'A prediction about the future; recency equal to the typical customer does not show a risk'),
+    'These customers bought recently, a median of 20 days ago.':
+        claim('median_recency, recency_vs_overall',
+              P.loc[3, 'median_recency'] == 20 and P.loc[3, 'recency_vs_overall'] < 0.5,
+              f"{P.loc[3, 'median_recency']:.0f} days, ratio {P.loc[3, 'recency_vs_overall']:.2f}"),
+    'They are new customers who have only just discovered the shop.':
+        claim('median_frequency', False, f"{P.loc[3, 'median_frequency']:.0f} invoices",
+              'The table has no first-purchase date, and a median of 2 invoices means at least half have bought twice'),
+    'They have a median of 2 orders and £401.80 of spend, below the typical £653.75.':
+        claim('median_frequency, median_monetary',
+              P.loc[3, 'median_frequency'] == 2 and P.loc[3, 'median_monetary'] == 401.80
+              and overall['monetary'] == 653.75,
+              f"{P.loc[3, 'median_frequency']:.0f} invoices, {P.loc[3, 'median_monetary']:,.2f} "
+              f"vs {overall['monetary']:,.2f}"),
+    'Many of them found the shop through social media.':
+        claim('median_recency, median_frequency', False,
+              f"{P.loc[3, 'median_recency']:.0f} days, {P.loc[3, 'median_frequency']:.0f} invoices",
+              'Recency and frequency say nothing about how customers found the shop; the data has no channel column'),
+    'A small incentive will turn them into repeat buyers.':
+        claim('median_frequency', False, f"{P.loc[3, 'median_frequency']:.0f} invoices",
+              'The median customer already has 2 invoices, and the effect of an incentive is a predicted result that '
+              'only an A/B test can show'),
+    'This is the largest segment, with 35.5% of customers.':
+        claim('share_pct', P['share_pct'].idxmax() == 4 and round(P.loc[4, 'share_pct'], 1) == 35.5,
+              f"{P.loc[4, 'share_pct']:.2f}%, next largest {P['share_pct'].drop(4).max():.2f}%"),
+    'They bought once and spent £296.86.':
+        claim('median_frequency, median_monetary', one_invoice_share[4] == 1 and P.loc[4, 'median_monetary'] == 296.86,
+              f"median {P.loc[4, 'median_frequency']:.0f} invoice, but only {one_invoice_share[4]:.1%} of the segment have "
+              f"exactly 1; median spend {P.loc[4, 'median_monetary']:,.2f}",
+              '"They bought once" is said of everyone, and more than a quarter of the segment bought more than once'),
+    'Their last order was 187 days ago, 3.7 times longer than the typical customer.':
+        claim('median_recency, recency_vs_overall',
+              P.loc[4, 'median_recency'] == 187 and round(P.loc[4, 'recency_vs_overall'], 1) == 3.7,
+              f"median {P.loc[4, 'median_recency']:.0f} days, ratio {P.loc[4, 'recency_vs_overall']:.2f}",
+              'Read as the typical customer of the segment against the typical customer'),
+    'They were probably disappointed with delivery times.':
+        claim('recency_vs_overall', False, f"{P.loc[4, 'recency_vs_overall']:.2f}",
+              'A long gap since the last order does not show its reason; the data has no delivery or satisfaction column'),
+    'A discount should bring them back.':
+        claim('median_frequency', False, f"{P.loc[4, 'median_frequency']:.0f} invoice",
+              'One past order does not show how customers will respond to a discount; only an A/B test can show it'),
+}
+claim_rows, segment_of = [], None
+for line in (AI_DIR / 'draft.md').read_text(encoding='utf-8').splitlines():
+    if line.startswith('## Segment'):
+        segment_of = int(line.split()[2].rstrip(':'))
+    elif line.strip():
+        sentence, source = line.rsplit(' (', 1)
+        assert sentence in checks, sentence
+        claim_rows.append({'segment': segment_of, 'sentence': sentence, 'ai_stated_source': source.rstrip(')'),
+                           **checks[sentence]})
+claims = pd.DataFrame(claim_rows)
+assert len(claims) == len(checks)
+assert set(claims.loc[claims['sentence'].str.contains('27.2%|They bought once'), 'verdict']) == {'REMOVED'}
+print(claims['verdict'].value_counts().to_dict())
+print(claims[['segment', 'verdict', 'sentence']].to_string(index=False))
+claims.to_csv(OUTPUTS / 'ai_claim_checks.csv', index=False)
+kept_text = claims[claims['verdict'] == 'SUPPORTED'].groupby('segment')['sentence'].apply(' '.join)
+log_decision('AI-assisted descriptions', 'Only the aggregated profile table was shared; every drafted sentence was turned '
+             'into a check against segment_profiles.csv',
+             f"{(claims['verdict'] == 'SUPPORTED').sum()} sentences kept, {(claims['verdict'] == 'REMOVED').sum()} removed "
+             '(claims no column measures, such as reasons, customer types, channels and predicted responses, and '
+             'numbers or wording the table does not support).')
