@@ -1,0 +1,5 @@
+segment,customers,share_pct,median_recency,median_frequency,median_monetary,recency_vs_overall,frequency_vs_overall,monetary_vs_overall,name,action,mean_silhouette,negative_silhouette_pct
+1,719,16.655085,9.0,10.0,3550.7,0.176471,5.0,5.431281,"Recent, very frequent, top spend","VIP care: early access to new ranges and a named account contact, no blanket discounts",0.293518,7.093185
+2,1172,27.148483,52.0,4.0,1329.11,1.019608,2.0,2.033055,"Average recency, repeat, above-average spend","Keep-in-touch: a reminder email with the product ranges they bought before, sent before they go quiet",0.303236,0.767918
+3,892,20.662497,20.0,2.0,401.8,0.392157,1.0,0.614608,"Recent, occasional, low spend",Second-order nurture: a short email series with a small incentive on the next order,0.260251,3.475336
+4,1534,35.533936,187.0,1.0,296.86,3.666667,0.5,0.454088,"Lapsed, mostly one-time, low spend","Low-cost win-back: one reactivation email, then a lower mailing frequency if there is no order",0.416404,0.0

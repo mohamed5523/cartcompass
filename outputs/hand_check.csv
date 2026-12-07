@@ -1,0 +1,4 @@
+CustomerID,recency_by_hand,frequency_by_hand,monetary_by_hand,recency_table,frequency_table,monetary_table
+12347,3,7,4310.0,3,7,4310.0
+12358,2,2,1168.06,2,2,1168.06
+12748,1,209,28405.56,1,209,28405.56

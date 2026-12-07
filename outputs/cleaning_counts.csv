@@ -1,0 +1,5 @@
+rule,rows_removed
+Exact duplicate rows,5268
+No customer ID,135037
+Unit price zero or below,40
+Customers with no purchase invoice or net spend of zero or below,592

@@ -1,0 +1,5 @@
+,kmeans_customers,ward_customers,kmeans_share_pct,ward_share_pct,ward_median_monetary,kmeans_median_monetary
+1,321,338,16.05,16.9,3403.995,3611.31
+2,551,706,27.55,35.3,1086.08,1298.66
+3,417,478,20.85,23.9,351.59,405.04
+4,711,478,35.55,23.9,217.98,300.85
