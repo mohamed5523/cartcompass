@@ -25,6 +25,7 @@ OUTPUTS = ROOT / 'outputs'
 FIGURES = ROOT / 'figures'
 HAND_CHECK_IDS = 'first, median-frequency and highest-frequency customer'
 RFM = ['recency', 'frequency', 'monetary']
+COLORS = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647']
 
 start = time.time()
 OUTPUTS.mkdir(exist_ok=True)
@@ -204,3 +205,36 @@ log_decision('Snapshot date', f'{snapshot.date()}, one day after the last invoic
              'Taken from the data, not the computer clock, so every run gives the same recency.')
 log_decision('Frequency', 'Number of distinct purchase invoices per customer',
              'An invoice is one visit; counting product lines would treat a large basket as many visits.')
+
+
+# 4. Feature preparation
+def make_feature_pipeline():
+    # log1p first to pull in the long right tails, then put the three features on one scale
+    return make_pipeline(FunctionTransformer(np.log1p, feature_names_out='one-to-one'), StandardScaler())
+
+
+print('\n=== 4. Feature preparation ===')
+prep = make_feature_pipeline().fit(rfm[RFM])
+X = prep.transform(rfm[RFM])
+spread = pd.DataFrame({'skew_raw': rfm[RFM].skew(), 'std_raw': rfm[RFM].std(),
+                       'skew_after': pd.DataFrame(X, columns=RFM).skew().values,
+                       'mean_after': X.mean(axis=0), 'std_after': X.std(axis=0)})
+print(spread.round(3).to_string())
+assert np.allclose(X.mean(axis=0), 0, atol=1e-9) and np.allclose(X.std(axis=0), 1)
+log_decision('Feature preparation', 'log1p, then StandardScaler, in one scikit-learn pipeline fitted once',
+             'Recency, frequency and monetary are right-skewed and on very different scales; k-means uses distances, '
+             'so one large feature would decide alone. log1p comes first because scaling first would give negative '
+             'values that log1p cannot handle well.')
+
+fig, axes = plt.subplots(2, 3, figsize=(13, 7))
+for i, feature in enumerate(RFM):
+    axes[0, i].hist(rfm[feature], bins=50, color=COLORS[0])
+    axes[0, i].set_title(f'{feature} before (skew {spread.loc[feature, "skew_raw"]:.2f})')
+    axes[1, i].hist(X[:, i], bins=50, color=COLORS[1])
+    axes[1, i].set_title(f'{feature} after log1p + scaling (skew {spread.loc[feature, "skew_after"]:.2f})')
+    axes[0, i].set_xlabel({'recency': 'days', 'frequency': 'invoices', 'monetary': 'net spend (GBP)'}[feature])
+    axes[1, i].set_xlabel('standard deviations')
+    axes[0, i].set_ylabel('customers')
+    axes[1, i].set_ylabel('customers')
+fig.suptitle('RFM distributions before and after the preparation pipeline')
+save_figure(fig, 'rfm_before_after.png')
