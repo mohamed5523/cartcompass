@@ -23,6 +23,7 @@ RAW_FILE = ROOT / 'data' / 'raw' / 'Online Retail.xlsx'
 CSV_COPY = ROOT / 'data' / 'online_retail.csv'
 OUTPUTS = ROOT / 'outputs'
 FIGURES = ROOT / 'figures'
+HAND_CHECK_IDS = 'first, median-frequency and highest-frequency customer'
 RFM = ['recency', 'frequency', 'monetary']
 
 start = time.time()
@@ -173,3 +174,33 @@ log_decision('Customers with no purchase or no net spend', 'Remove customers who
              f'{len(dropped_customers)} customers.', dropped_rows)
 log_decision('Row reconciliation', 'Raw rows minus removed rows equals the rows used',
              f"{audit['rows']:,} - {cleaning['rows_removed'].sum():,} = {used_rows:,}", used_rows)
+
+# 3. RFM table
+print('\n=== 3. RFM table ===')
+print(f'Snapshot date: {snapshot.date()} (last invoice date in the data plus one day)')
+assert rfm.index.is_unique and not rfm.isna().any().any() and (rfm > 0).all().all()
+print(f'{len(rfm):,} customers, one row each, no missing values, all RFM values > 0')
+print(rfm.describe().round(2).to_string())
+rfm.to_csv(OUTPUTS / 'rfm_features.csv')
+
+check_ids = [rfm.index[0], (rfm['frequency'] - rfm['frequency'].median()).abs().idxmin(), rfm['frequency'].idxmax()]
+hand_rows = []
+for customer in check_ids:
+    lines = clean_rows[clean_rows['CustomerID'] == customer]
+    bought = lines[~lines['is_cancellation']]
+    by_hand = {'recency': (snapshot - bought['InvoiceDate'].max().normalize()).days,
+               'frequency': len(set(bought['InvoiceNo'])),
+               'monetary': round(float((lines['Quantity'] * lines['UnitPrice']).sum()), 2)}
+    table = rfm.loc[customer].astype(float)
+    hand_rows.append({'CustomerID': customer, **{f'{k}_by_hand': v for k, v in by_hand.items()},
+                      **{f'{k}_table': rfm.loc[customer, k] for k in RFM}})
+    assert by_hand['recency'] == table['recency'] and by_hand['frequency'] == table['frequency']
+    assert np.isclose(by_hand['monetary'], table['monetary'])
+hand_check = pd.DataFrame(hand_rows)
+hand_check.to_csv(OUTPUTS / 'hand_check.csv', index=False)
+print(f'Hand check ({HAND_CHECK_IDS}):')
+print(hand_check.to_string(index=False))
+log_decision('Snapshot date', f'{snapshot.date()}, one day after the last invoice in the data',
+             'Taken from the data, not the computer clock, so every run gives the same recency.')
+log_decision('Frequency', 'Number of distinct purchase invoices per customer',
+             'An invoice is one visit; counting product lines would treat a large basket as many visits.')
