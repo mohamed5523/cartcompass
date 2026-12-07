@@ -34,8 +34,14 @@ STABILITY_SEEDS = [1, 2, 3, 4, 5]
 N_SUBSAMPLES = 20
 SUBSAMPLE_FRAC = 0.8
 HIER_SAMPLE_SIZE = 2000
+ISO_CONTAMINATION = 0.01
+ISO_TOP_N = 10
+ISO_N_ESTIMATORS = 200
+LARGE_BUYER_INVOICES = 20
+LARGE_BUYER_SPEND = 10000
 TOP_SPENDERS_CHECKED = 20
 DENDROGRAM_LEAVES = 30
+MIGRATION_MONTHS_BACK = 6
 HAND_CHECK_IDS = 'first, median-frequency and highest-frequency customer'
 RFM = ['recency', 'frequency', 'monetary']
 COLORS = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647']
@@ -421,3 +427,118 @@ ax.set_title(f'Ward dendrogram on a random sample of {HIER_SAMPLE_SIZE:,} custom
 ax.set_xlabel('cluster (number of customers in brackets)')
 ax.set_ylabel('Ward merge distance (scaled units)')
 save_figure(fig, 'dendrogram_sample.png')
+
+# 8. PCA view and Isolation Forest
+print('\n=== 8. PCA and unusual customers ===')
+pca = PCA(n_components=2).fit(X)
+pcs = pca.transform(X)
+ratio = pca.explained_variance_ratio_
+print(f'PCA explained variance: PC1 {ratio[0]:.4f}, PC2 {ratio[1]:.4f}, total {ratio.sum():.4f}')
+iso = IsolationForest(n_estimators=ISO_N_ESTIMATORS, contamination=ISO_CONTAMINATION, random_state=SEED).fit(X)
+unusual = iso.predict(X) == -1
+iso_score = iso.decision_function(X)
+flagged = rfm[unusual].assign(segment=segments[unusual], score=iso_score[unusual]).sort_values('score')
+print(f'Isolation Forest flagged {unusual.sum()} customers ({unusual.mean():.2%})')
+print('Most unusual customers:')
+print(flagged.head(ISO_TOP_N).round(4).to_string())
+flagged_by_segment = pd.Series(segments[unusual]).value_counts().reindex(profiles.index, fill_value=0)
+flag_profile = rfm[unusual][RFM].median()
+print('Flagged customers per segment:', flagged_by_segment.to_dict(), '| flagged medians:', flag_profile.to_dict())
+without = profile(rfm[~unusual], segments[~unusual])[0]
+shift = (without[[f'median_{c}' for c in RFM]] / profiles[[f'median_{c}' for c in RFM]] - 1).abs()
+median_shift = shift.max().max()
+shift_where = shift.stack().idxmax()
+print(f'Largest change of a segment median when the flagged customers are left out: {median_shift:.2%} '
+      f'(segment {shift_where[0]}, {shift_where[1]}: {profiles.loc[shift_where]:,.2f} -> {without.loc[shift_where]:,.2f})')
+gross = clean_rows[~clean_rows['is_cancellation']].groupby('CustomerID')['amount'].sum()
+cancelled = -clean_rows[clean_rows['is_cancellation']].groupby('CustomerID')['amount'].sum()
+flagged['gross_purchases'] = gross.reindex(flagged.index).round(2)
+flagged['cancelled'] = cancelled.reindex(flagged.index).fillna(0).round(2)
+large = (flagged['frequency'] >= LARGE_BUYER_INVOICES) | (flagged['monetary'] >= LARGE_BUYER_SPEND)
+flagged['review_group'] = np.where(large, 'large buyer', 'small net spend')
+odd = flagged[~large]
+print(f'Flagged with at least {LARGE_BUYER_INVOICES} invoices or {LARGE_BUYER_SPEND:,} net spend: {large.sum()} '
+      f'(segments {flagged.loc[large, "segment"].value_counts().to_dict()})')
+print('Other flagged customers:')
+print(odd[RFM + ['segment', 'gross_purchases', 'cancelled']].to_string())
+flagged.round(4).to_csv(OUTPUTS / 'unusual_customers.csv')
+odd_text = '; '.join(f'customer {cid} (segment {row.segment}) bought £{row.gross_purchases:,.2f} and cancelled '
+                     f'£{row.cancelled:,.2f} ({row.cancelled / row.gross_purchases:.3%}), leaving £{row.monetary:,.2f}'
+                     for cid, row in odd.iterrows())
+log_decision('Unusual customers', f'Keep all {unusual.sum()} customers flagged by Isolation Forest in their segments, '
+             'mark them with is_unusual = 1, and pass them to the sales team for review',
+             f'{large.sum()} have at least {LARGE_BUYER_INVOICES} invoices or £{LARGE_BUYER_SPEND:,} of net spend: large, '
+             f'possibly wholesale buyers, and part of the most valuable customers. {len(odd)} other: {odd_text}; its net '
+             'figures are what the data shows, but the large cancellation should be investigated. Leaving all flagged '
+             f'customers out changes no segment median by more than {median_shift:.1%}. Unusual does not mean wrong '
+             'or fraud.')
+
+fig, ax = plt.subplots(figsize=(9, 6.5))
+for seg in profiles.index:
+    mask = segments == seg
+    ax.scatter(pcs[mask, 0], pcs[mask, 1], s=10, alpha=0.55, color=COLORS[seg - 1],
+               label=f'{seg}. {profiles.loc[seg, "name"]} ({profiles.loc[seg, "share_pct"]:.0f}%)')
+ax.scatter(pcs[unusual, 0], pcs[unusual, 1], s=40, facecolors='none', edgecolors='black', linewidths=0.8,
+           label=f'Flagged by Isolation Forest ({unusual.sum()})')
+ax.set_title(f'Customer segments (k = {FINAL_K}) in PCA 2D')
+ax.set_xlabel(f'PC1 ({ratio[0]:.1%} of variance)')
+ax.set_ylabel(f'PC2 ({ratio[1]:.1%} of variance)')
+ax.legend(fontsize=8, loc='best')
+save_figure(fig, 'pca_segments.png')
+
+fig, ax = plt.subplots(figsize=(9, 4.5))
+labels_text = [f'{s}. {profiles.loc[s, "name"]}' for s in profiles.index][::-1]
+values = profiles['share_pct'].values[::-1]
+bars = ax.barh(labels_text, values, color=[COLORS[s - 1] for s in profiles.index][::-1])
+for bar, value, n in zip(bars, values, profiles['customers'].values[::-1]):
+    ax.text(bar.get_width() + 0.5, bar.get_y() + bar.get_height() / 2, f'{value:.1f}% ({n:,})', va='center', fontsize=9)
+ax.set_title('Share of customers by segment')
+ax.set_xlabel('share of customers (%)')
+ax.set_xlim(0, values.max() * 1.25)
+ax.grid(axis='y', visible=False)
+save_figure(fig, 'segment_shares.png')
+
+# 9. Migration check: model learned on the earlier snapshot only
+print('\n=== 9. Migration check ===')
+early_snapshot = snapshot - pd.DateOffset(months=MIGRATION_MONTHS_BACK)
+early_rows = clean_rows[clean_rows['InvoiceDate'] < early_snapshot]
+assert early_rows['InvoiceDate'].max() < early_snapshot
+early_rfm, early_dropped = build_rfm(early_rows, early_snapshot)
+early_prep = make_feature_pipeline().fit(early_rfm[RFM])
+early_scaler_mean = early_prep[-1].mean_.copy()
+early_model = fit_kmeans(early_prep.transform(early_rfm[RFM]), FINAL_K)
+early_order = early_rfm.groupby(early_model.labels_)['monetary'].median().sort_values(ascending=False).index
+relabel = {old: new for new, old in enumerate(early_order, start=1)}
+early_segments = pd.Series(early_model.labels_, index=early_rfm.index).map(relabel)
+later_segments = pd.Series(early_model.predict(early_prep.transform(rfm[RFM])), index=rfm.index).map(relabel)
+assert np.array_equal(early_prep[-1].mean_, early_scaler_mean)
+assert np.allclose(early_scaler_mean, np.log1p(early_rfm[RFM]).mean().values)
+assert len(early_model.labels_) == len(early_rfm)
+early_profiles = profile(early_rfm, early_segments.to_numpy())[0]
+both = early_segments.index.intersection(later_segments.index)
+migration = pd.crosstab(early_segments[both], later_segments[both])
+migration.index.name, migration.columns.name = 'segment_at_early_snapshot', 'segment_at_final_snapshot'
+new_customers = later_segments.drop(both)
+gone = early_segments.index.difference(rfm.index)
+assert set(gone) <= set(dropped_customers)
+growth = pd.DataFrame({'early': early_rfm.loc[both, RFM].median(), 'final': rfm.loc[both, RFM].median()})
+stayed = (early_segments[both] == later_segments[both]).mean()
+changed = int((early_segments[both] != later_segments[both]).sum())
+agreement = adjusted_rand_score(segments, later_segments.loc[rfm.index])
+print(f'Early snapshot {early_snapshot.date()}: {len(early_rfm):,} customers from {len(early_rows):,} rows '
+      f'(last row {early_rows["InvoiceDate"].max()})')
+print('Early segment profiles (names from the early medians):')
+print(early_profiles.drop(columns='name').round(2).assign(name=early_profiles['name']).to_string())
+print(migration.to_string())
+print(f'Present at both dates: {len(both):,} | same segment: {stayed:.1%} | changed segment: {changed:,} | '
+      f'new after the early snapshot: {len(new_customers):,} | early customers missing at the final snapshot: {len(gone)}')
+print('New customers by later segment:', new_customers.value_counts().sort_index().to_dict())
+print('Medians of the customers present at both dates (early vs final):', growth.to_dict())
+print('Scaler of the early pipeline unchanged after transforming the final RFM:',
+      np.array_equal(early_prep[-1].mean_, early_scaler_mean))
+print(f'ARI between the early model applied to the final data and the final segments: {agreement:.4f}')
+migration.to_csv(OUTPUTS / 'migration_table.csv')
+log_decision('Migration check', f'Earlier snapshot {early_snapshot.date()} ({MIGRATION_MONTHS_BACK} months before the '
+             'final one); pipeline and k-means fitted on the earlier RFM only and applied unchanged to the final RFM',
+             'Anything learned at the later date would leak information from the future. New customers have no earlier '
+             'segment, so they are reported apart from the migration table.')
