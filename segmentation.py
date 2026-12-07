@@ -23,6 +23,16 @@ RAW_FILE = ROOT / 'data' / 'raw' / 'Online Retail.xlsx'
 CSV_COPY = ROOT / 'data' / 'online_retail.csv'
 OUTPUTS = ROOT / 'outputs'
 FIGURES = ROOT / 'figures'
+SEED = 42
+K_RANGE = range(3, 9)
+MAX_CAMPAIGNS = 5
+MIN_SEGMENT_SHARE = 0.05
+MIN_MEAN_ARI = 0.85
+FINAL_K = 4
+N_INIT = 10
+STABILITY_SEEDS = [1, 2, 3, 4, 5]
+N_SUBSAMPLES = 20
+SUBSAMPLE_FRAC = 0.8
 HAND_CHECK_IDS = 'first, median-frequency and highest-frequency customer'
 RFM = ['recency', 'frequency', 'monetary']
 COLORS = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647']
@@ -238,3 +248,65 @@ for i, feature in enumerate(RFM):
     axes[1, i].set_ylabel('customers')
 fig.suptitle('RFM distributions before and after the preparation pipeline')
 save_figure(fig, 'rfm_before_after.png')
+
+# 5. Choosing k
+print('\n=== 5. Choosing k ===')
+
+
+def fit_kmeans(features, k, seed=SEED):
+    return KMeans(n_clusters=k, n_init=N_INIT, random_state=seed).fit(features)
+
+
+def stability(features, k, reference):
+    seed_ari = [adjusted_rand_score(reference, fit_kmeans(features, k, s).labels_) for s in STABILITY_SEEDS]
+    rng = np.random.default_rng(SEED)
+    sub_ari = []
+    for _ in range(N_SUBSAMPLES):
+        rows = rng.choice(len(features), size=int(SUBSAMPLE_FRAC * len(features)), replace=False)
+        sub_ari.append(adjusted_rand_score(reference[rows], fit_kmeans(features[rows], k).labels_))
+    return seed_ari, sub_ari
+
+
+k_rows, k_labels = [], {}
+for k in K_RANGE:
+    model = fit_kmeans(X, k)
+    k_labels[k] = model.labels_
+    sizes = np.bincount(model.labels_)
+    k_rows.append({'k': k, 'inertia': model.inertia_, 'mean_silhouette': silhouette_score(X, model.labels_),
+                   'smallest_share': sizes.min() / len(X), 'fits_campaign_limit': k <= MAX_CAMPAIGNS})
+k_table = pd.DataFrame(k_rows).set_index('k')
+for k in K_RANGE:
+    seed_ari, sub_ari = stability(X, k, k_labels[k])
+    k_table.loc[k, ['seed_ari_mean', 'seed_ari_min', 'subsample_ari_mean', 'subsample_ari_min']] = [
+        np.mean(seed_ari), np.min(seed_ari), np.mean(sub_ari), np.min(sub_ari)]
+    neg = pd.Series(silhouette_samples(X, k_labels[k]) < 0).groupby(k_labels[k]).mean()
+    k_table.loc[k, 'max_negative_silhouette_share'] = neg.max()
+print(k_table.round(4).to_string())
+k_table.round(6).to_csv(OUTPUTS / 'k_selection.csv')
+
+fig, ax = plt.subplots(figsize=(7, 4.5))
+ax.plot(k_table.index, k_table['inertia'], marker='o', color=COLORS[0])
+ax.axvline(FINAL_K, color='#666666', linestyle=':', label=f'chosen k = {FINAL_K}')
+ax.set_title('Elbow method: k-means inertia by number of segments')
+ax.set_xlabel('number of segments (k)')
+ax.set_ylabel('inertia (sum of squared distances, scaled units)')
+ax.legend()
+save_figure(fig, 'elbow.png')
+fig, ax = plt.subplots(figsize=(7, 4.5))
+ax.plot(k_table.index, k_table['mean_silhouette'], marker='o', color=COLORS[1])
+ax.axvline(FINAL_K, color='#666666', linestyle=':', label=f'chosen k = {FINAL_K}')
+ax.set_title('Mean silhouette score by number of segments')
+ax.set_xlabel('number of segments (k)')
+ax.set_ylabel('mean silhouette (-1 to 1)')
+ax.legend()
+save_figure(fig, 'silhouette.png')
+
+chosen = k_table.loc[FINAL_K]
+assert k_table['mean_silhouette'].idxmax() == 3 and k_table['subsample_ari_mean'].idxmax() == 3
+assert (k_table.loc[5:, 'mean_silhouette'] < chosen['mean_silhouette']).all()
+assert (k_table.loc[5:, 'subsample_ari_mean'] < chosen['subsample_ari_mean']).all()
+assert (k_table.loc[6:, 'seed_ari_min'] < chosen['seed_ari_min']).all()
+assert FINAL_K <= MAX_CAMPAIGNS and chosen['smallest_share'] >= MIN_SEGMENT_SHARE
+assert chosen['seed_ari_mean'] >= MIN_MEAN_ARI and chosen['subsample_ari_mean'] >= MIN_MEAN_ARI
+print(f'Chosen k = {FINAL_K}: silhouette {chosen["mean_silhouette"]:.4f}, seed ARI min {chosen["seed_ari_min"]:.4f}, '
+      f'subsample ARI min {chosen["subsample_ari_min"]:.4f}, smallest segment {chosen["smallest_share"]:.1%}')
