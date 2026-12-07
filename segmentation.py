@@ -668,3 +668,316 @@ log_decision('AI-assisted descriptions', 'Only the aggregated profile table was 
              f"{(claims['verdict'] == 'SUPPORTED').sum()} sentences kept, {(claims['verdict'] == 'REMOVED').sum()} removed "
              '(claims no column measures, such as reasons, customer types, channels and predicted responses, and '
              'numbers or wording the table does not support).')
+
+# 12. Decision log, verification log and report
+print('\n=== 12. Written outputs ===')
+k_view = k_table.reset_index()[['k', 'inertia', 'mean_silhouette', 'seed_ari_mean', 'seed_ari_min',
+                                'subsample_ari_mean', 'subsample_ari_min', 'smallest_share',
+                                'max_negative_silhouette_share', 'fits_campaign_limit']]
+k_view['smallest_share'] = k_view['smallest_share'] * 100
+k_view['max_negative_silhouette_share'] = k_view['max_negative_silhouette_share'] * 100
+k_view.columns = ['k', 'Inertia', 'Mean silhouette', 'Seed ARI mean', 'Seed ARI min', 'Subsample ARI mean',
+                  'Subsample ARI min', 'Smallest segment (%)', 'Max negative silhouette (%)', 'Within 5 campaigns']
+k_view['Within 5 campaigns'] = k_view['Within 5 campaigns'].map({True: 'yes', False: 'no'})
+k3_mid, k4 = k3.loc[2], profiles
+k5_small = k5['share_pct'].min()
+assert k5['share_pct'].idxmin() == 1
+higher_k = k_table.loc[[k for k in K_RANGE if k > MAX_CAMPAIGNS]]
+log_decision('Number of segments', f'k = {FINAL_K}',
+             f"Silhouette {chosen['mean_silhouette']:.3f} is close to the best value "
+             f"({k_table['mean_silhouette'].max():.3f} at k = {k_table['mean_silhouette'].idxmax()}), the result is "
+             f"stable (seed ARI mean {chosen['seed_ari_mean']:.3f}, "
+             f"subsample ARI mean {chosen['subsample_ari_mean']:.3f}), the smallest segment holds "
+             f"{chosen['smallest_share']:.1%} of customers, and four segments need four different actions within the limit "
+             f'of {MAX_CAMPAIGNS} campaigns. k = 3 merges two groups that need different actions; k = 5 to 8 are less '
+             'stable, and k = 6 to 8 exceed the campaign limit.')
+log_decision('Alternative method', f'Ward hierarchical clustering on a random sample of {HIER_SAMPLE_SIZE:,} customers '
+             f'(seed {SEED}); k-means is kept',
+             f'Ward on all customers needs a full distance matrix; the sample keeps it fast. Agreement with k-means is '
+             f'moderate (ARI {ward_ari:.3f}), Ward has the lower silhouette ({ward_sil:.3f} vs '
+             f'{kmeans_sil_sample:.3f}), and '
+             'k-means can assign new customers with predict, which the monthly refresh needs.')
+log_decision('Profile statistic', 'Medians in original units, and each median divided by the median of all customers',
+             f"Spend is very skewed (skew {spread.loc['monetary', 'skew_raw']:.1f}); a mean would be pulled by a few very "
+             'large buyers.')
+log_decision('Segment names and actions', 'Names come from the ratios to the overall median (rules in describe_segment); '
+             'each name maps to one action, and the code checks that no two segments share an action',
+             'Names describe behaviour the numbers show, not invented personas.')
+
+decision_md = '# Decision log\n\nWritten by `segmentation.py`; every count comes from the run.\n\n' + md_table(
+    pd.DataFrame(decisions).rename(columns=str.capitalize)) + '\n\n## Cleaning counts\n\n' + md_table(
+    pd.concat([pd.DataFrame([{'rule': 'Raw rows', 'rows_removed': audit['rows']}]), cleaning,
+               pd.DataFrame([{'rule': 'Rows used for RFM', 'rows_removed': used_rows}])]).rename(
+        columns={'rule': 'Step', 'rows_removed': 'Rows'})) + '\n'
+(ROOT / 'decision_log.md').write_text(decision_md, encoding='utf-8')
+
+claims_view = claims[['segment', 'sentence', 'ai_stated_source', 'column', 'number', 'verdict', 'reason']].copy()
+claims_view.columns = ['Segment', 'Sentence', 'AI stated source', 'Column checked', 'Number', 'Verdict', 'Reason']
+ai_md = f"""# AI verification log
+
+An AI assistant was used only to draft the wording of the segment descriptions. It received the aggregated table
+below and nothing else: no customer rows and no customer IDs. Every sentence of its draft was turned into a check
+against `outputs/segment_profiles.csv`; the checks run inside `segmentation.py` (section 11) and their results are also
+saved in `outputs/ai_claim_checks.csv`.
+
+Rule used: a sentence is SUPPORTED only if every number in it matches the table and its wording claims no more than
+the table shows. A segment number without the word median is read as the typical (median) customer of that segment,
+because the shared table holds only medians; a sentence that says something about every customer ("they bought once")
+needs the share of customers it is true for. Reasons, customer types, channels, attitudes and predicted responses are
+always REMOVED, because no column in the data measures them.
+
+## 1. Aggregated input shared
+
+Overall medians: {overall_md}.
+
+{shared_md}
+
+## 2. Prompt
+
+{(AI_DIR / 'prompt.md').read_text(encoding='utf-8').strip()}
+
+## 3. Draft received
+
+{(AI_DIR / 'draft.md').read_text(encoding='utf-8').strip()}
+
+## 4. Verification, sentence by sentence
+
+{md_table(claims_view)}
+
+**Result:** {(claims['verdict'] == 'SUPPORTED').sum()} sentences SUPPORTED, {(claims['verdict'] == 'REMOVED').sum()} REMOVED.
+The removed sentences either claim something no column measures (loyalty, customer types, acquisition channels,
+reasons, campaign results) or state a number or a wording the table does not support (27.2% for a share of 27.1%,
+"they bought once" for a segment where not everyone did). Only SUPPORTED sentences are used in `segment_report.md`.
+"""
+(ROOT / 'ai_verification_log.md').write_text(ai_md, encoding='utf-8')
+
+action_rows = []
+caveats = {
+    1: f"{(flagged.loc[large, 'segment'] == 1).sum()} of the {unusual.sum()} unusual customers are here, each with at least "
+       f"{LARGE_BUYER_INVOICES} invoices or £{LARGE_BUYER_SPEND:,} of net spend (possibly wholesale); check they are not "
+       f"trade accounts before offering retail perks. Highest negative-silhouette share "
+       f"({profiles.loc[1, 'negative_silhouette_pct']:.1f}%).",
+    2: f"The middle half bought {spread_by_segment.loc[2, ('recency', 0.25)]:.0f} to "
+       f"{spread_by_segment.loc[2, ('recency', 0.75)]:.0f} days ago, so the segment holds both active customers and ones "
+       'that are slowing down; the right reminder timing has to be tested.',
+    3: f"Lowest mean silhouette ({profiles.loc[3, 'mean_silhouette']:.2f}): for {neighbours.loc[3, 2]:.0%} of its customers "
+       f"the next-nearest segment is 2 and for {neighbours.loc[3, 4]:.0%} it is 4, so one more order or a few quiet months "
+       'can move them.',
+    4: f"Largest segment ({profiles.loc[4, 'share_pct']:.1f}%) with the lowest median spend "
+       f"(£{profiles.loc[4, 'median_monetary']:,.2f}), and {1 - one_invoice_share[4]:.0%} of it bought more than once; the "
+       'campaign cost could exceed the value won back.',
+}
+for seg, row in profiles.iterrows():
+    action_rows.append({'Segment': f"{seg}. {row['name']}", 'Customers': f"{row['customers']:,}",
+                        'Share': f"{row['share_pct']:.1f}%",
+                        'Key numbers (medians)': f"{row['median_recency']:.0f} days since last order, "
+                                                 f"{row['median_frequency']:.0f} "
+                                                 f"invoice{'s' if row['median_frequency'] != 1 else ''}, "
+                                                 f"£{row['median_monetary']:,.2f} "
+                                                 f"({row['monetary_vs_overall']:.2f}x typical spend)",
+                        'Action': row['action'], 'Risk or caveat': caveats[seg]})
+action_md = md_table(pd.DataFrame(action_rows))
+profile_view = profiles[['name', 'customers', 'share_pct', 'median_recency', 'median_frequency', 'median_monetary',
+                         'recency_vs_overall', 'frequency_vs_overall', 'monetary_vs_overall', 'mean_silhouette',
+                         'negative_silhouette_pct']].reset_index()
+profile_view.columns = ['Segment', 'Name', 'Customers', 'Share (%)', 'Recency (days)', 'Frequency (invoices)',
+                        'Monetary (GBP)', 'Recency vs overall', 'Frequency vs overall', 'Monetary vs overall',
+                        'Mean silhouette', 'Negative silhouette (%)']
+compare_view = compare.reset_index().rename(columns={'index': 'segment'})[
+    ['segment', 'kmeans_customers', 'ward_customers', 'kmeans_share_pct', 'ward_share_pct', 'kmeans_median_monetary',
+     'ward_median_monetary']]
+compare_view.columns = ['Segment', 'k-means customers', 'Ward customers', 'k-means share (%)', 'Ward share (%)',
+                        'k-means median spend (GBP)', 'Ward median spend (GBP)']
+top_view = flagged.head(ISO_TOP_N).reset_index()[['CustomerID', 'recency', 'frequency', 'monetary', 'segment', 'score']]
+top_view['CustomerID'] = top_view['CustomerID'].astype(str)
+top_view['score'] = top_view['score'].map(lambda v: f'{v:.4f}')
+top_view.columns = ['CustomerID', 'Recency (days)', 'Frequency', 'Monetary (GBP)', 'Segment', 'Isolation Forest score']
+early_view = early_profiles[['name', 'customers', 'share_pct', 'median_recency', 'median_frequency',
+                             'median_monetary']].reset_index()
+early_view.columns = ['Early segment', 'Name (early medians)', 'Customers', 'Share (%)', 'Recency (days)',
+                      'Frequency', 'Monetary (GBP)']
+migration_view = migration.reset_index().rename(columns={'segment_at_early_snapshot': 'Early segment \\ final'})
+migration_view.columns = [str(c) for c in migration_view.columns]
+up_moves = sum(migration.loc[a, b] for a in migration.index for b in migration.columns if b < a)
+down_moves = sum(migration.loc[a, b] for a in migration.index for b in migration.columns if b > a)
+new_by_segment = new_customers.value_counts().sort_index()
+
+report = f"""# CartCompass customer segments: report for the marketing team
+
+**Summary.** The {len(rfm):,} identified customers of the online gift retailer split into **{FINAL_K} segments** by how
+recently they bought, how often and how much. Each segment gets its own action (table in section 6). The segments are
+**exploratory**: they describe past behaviour and do not show why customers behave this way or how they will respond.
+
+Every number below is written by `segmentation.py` from the run; the tables are in `outputs/` and the figures in
+`figures/`.
+
+## 1. Problem
+
+The team sends the same email to every customer. It needs a small number of segments it can recognise by behaviour,
+each with a different action, and needs to know how far they can be trusted. At most {MAX_CAMPAIGNS} campaigns can run
+per quarter (a project assumption, not a fact from the data).
+
+## 2. Data
+
+UCI Online Retail: invoice lines of a UK-based online gift retailer from {audit['first_invoice']:%d %B %Y} to
+{audit['last_invoice']:%d %B %Y}; {audit['rows']:,} rows and {audit['customers']:,} customer IDs.
+
+{md_table(cleaning.rename(columns={'rule': 'Cleaning rule', 'rows_removed': 'Rows removed'}))}
+
+{audit['rows']:,} raw rows minus {cleaning['rows_removed'].sum():,} removed rows = **{used_rows:,} rows used**. Rows
+without a customer ID are {no_id_rows / (audit['rows'] - clean_steps[0][1]):.1%} of the rows left after removing
+duplicates and
+{uncovered_value:.1%} of the positive sales value: **the segments do not cover that activity.** Cancellations are netted
+against spend ({cancelled_value / gross_value:.1%} of gross purchases) but never counted as visits. Every rule and its
+trade-off is in `decision_log.md`.
+
+## 3. Method
+
+- **RFM per customer** at the snapshot date {snapshot.date()} (one day after the last invoice in the data): recency =
+  days since the last purchase, frequency = number of distinct purchase invoices, monetary = net spend in GBP. One row
+  per customer, no missing values, all values above zero. Three customers were recomputed directly from their invoice
+  lines and match the table:
+
+{md_table(hand_check.astype({'CustomerID': str}))}
+
+- **Preparation:** log1p and then standard scaling, in one pipeline. Skew falls from
+  {' / '.join(f"{spread.loc[c, 'skew_raw']:.2f}" for c in RFM)}
+  to {' / '.join(f"{spread.loc[c, 'skew_after']:.2f}" for c in RFM)}
+  (recency / frequency / monetary); after scaling every feature has mean 0 and standard deviation 1. The same
+  pipeline is fitted once per snapshot and then only applied: in the migration check, transforming the final data
+  leaves the earlier scaler unchanged (checked in code).
+- **Clustering:** k-means ({N_INIT} starts, seed {SEED}); segments are numbered by median spend, highest first.
+
+![RFM before and after preparation](figures/rfm_before_after.png)
+
+## 4. Choice of k
+
+{md_table(k_view, 3)}
+
+![Elbow](figures/elbow.png)
+![Silhouette](figures/silhouette.png)
+
+The elbow plot shows no sharp bend: inertia falls steadily from {k_table.loc[3, 'inertia']:,.0f} at k = 3 to
+{k_table.loc[8, 'inertia']:,.0f} at k = 8, so it cannot decide alone. The decision combines four kinds of evidence:
+
+- **Silhouette:** k = {FINAL_K} scores {chosen['mean_silhouette']:.3f}, almost the best value
+  ({k_table['mean_silhouette'].max():.3f} at k = {k_table['mean_silhouette'].idxmax()}); higher k values score lower.
+- **Stability:** with {len(STABILITY_SEEDS)} other seeds the ARI is {chosen['seed_ari_mean']:.3f} on average (minimum
+  {chosen['seed_ari_min']:.3f}); on {N_SUBSAMPLES} subsamples of {SUBSAMPLE_FRAC:.0%} of customers it is
+  {chosen['subsample_ari_mean']:.3f} on average, but the lowest of the {N_SUBSAMPLES} subsamples gives
+  {chosen['subsample_ari_min']:.3f}, so the border between two segments can move.
+- **Size:** the smallest segment holds {chosen['smallest_share']:.1%} of customers, large enough for a campaign.
+- **Actionability:** four segments with four different actions fit the limit of {MAX_CAMPAIGNS} campaigns.
+
+**Why not the others.** k = 3 is the most stable and has the best silhouette, but its middle segment
+({k3_mid['share_pct']:.1f}% of customers: {k3_mid['median_recency']:.0f} days, {k3_mid['median_frequency']:.0f} invoices,
+£{k3_mid['median_monetary']:,.2f}) mixes two groups that k = 4 separates and that need different actions: repeat buyers
+({k4.loc[2, 'median_recency']:.0f} days, {k4.loc[2, 'median_frequency']:.0f} invoices, £{k4.loc[2, 'median_monetary']:,.2f})
+and recent low spenders ({k4.loc[3, 'median_recency']:.0f} days, {k4.loc[3, 'median_frequency']:.0f} invoices,
+£{k4.loc[3, 'median_monetary']:,.2f}). k = 5 has a lower silhouette ({k_table.loc[5, 'mean_silhouette']:.3f}), a less stable
+result (subsample ARI mean {k_table.loc[5, 'subsample_ari_mean']:.3f}, minimum {k_table.loc[5, 'subsample_ari_min']:.3f}),
+a small top segment ({k5_small:.1f}%) and uses all five campaign slots. k = 6 to 8 exceed the campaign limit, score
+{higher_k['mean_silhouette'].max():.3f} or less and are less stable (seed ARI minimum down to
+{higher_k['seed_ari_min'].min():.3f}).
+
+## 5. Validation results
+
+**Per segment:**
+
+{md_table(profile_view, 2)}
+
+Mean silhouette per segment ranges from {profiles['mean_silhouette'].min():.2f} to {profiles['mean_silhouette'].max():.2f};
+the share of customers with a negative silhouette (closer to another segment than to their own) is at most
+{profiles['negative_silhouette_pct'].max():.1f}% (segment {profiles['negative_silhouette_pct'].idxmax()}).
+
+**Alternative method.** Ward hierarchical clustering with {FINAL_K} clusters on a random sample of
+{HIER_SAMPLE_SIZE:,} customers (seed {SEED}; Ward needs all pairwise distances, so a sample keeps it fast):
+
+{md_table(compare_view, 2)}
+
+Agreement with k-means on the same customers is moderate (ARI {ward_ari:.3f}). Ward makes the lowest-value group much
+smaller ({compare.loc[4, 'ward_share_pct']:.1f}% vs {compare.loc[4, 'kmeans_share_pct']:.1f}%) and has the lower silhouette
+({ward_sil:.3f} vs {kmeans_sil_sample:.3f}). Hierarchical clustering gives every customer a cluster, so there is no noise
+share. Both methods put all {TOP_SPENDERS_CHECKED} highest spenders of the sample in segment 1, so they treat the extreme
+customers the same way. **Recommendation: k-means**, because it separates the segments better, is stable,
+runs on all customers, and can place new customers into the existing segments, which a monthly refresh needs.
+
+![Ward dendrogram](figures/dendrogram_sample.png)
+
+**PCA view.** The first two components keep {ratio.sum():.1%} of the variance (PC1 {ratio[0]:.1%}, PC2 {ratio[1]:.1%}).
+
+![Segments in PCA 2D](figures/pca_segments.png)
+
+**Unusual customers.** Isolation Forest on the scaled RFM features flags {unusual.sum()} customers
+({unusual.mean():.1%}). {large.sum()} of them have at least {LARGE_BUYER_INVOICES} invoices or £{LARGE_BUYER_SPEND:,} of net
+spend (medians {flagged.loc[large, 'frequency'].median():.1f} invoices and £{flagged.loc[large, 'monetary'].median():,.2f}),
+all in segment 1: large buyers, possibly wholesale.
+{'The remaining one' if len(odd) == 1 else f'The other {len(odd)}'}: {odd_text}. The ten most unusual:
+
+{md_table(top_view, 2)}
+
+**Decision:** all of them stay in their segments and are marked `is_unusual = 1` in `customer_segments.csv`; the full
+list is in `outputs/unusual_customers.csv`. The large buyers go to the sales team to check for trade accounts, and the
+large cancellation is passed on to be investigated. Leaving them out changes no segment median by more than
+{median_shift:.1%} (the largest change is segment {shift_where[0]}'s {shift_where[1]}:
+{profiles.loc[shift_where]:,.2f} becomes {without.loc[shift_where]:,.2f}).
+Unusual means unusual, not wrong and not fraud.
+
+**Migration over time.** RFM was built again at {early_snapshot.date()}, {MIGRATION_MONTHS_BACK} months before the final
+snapshot, from transactions before that date only. The scaler and k-means were fitted on that earlier table alone and
+then applied, without refitting, to the final RFM table. The early segments:
+
+{md_table(early_view, 2)}
+
+{md_table(migration_view)}
+
+Of the {len(both):,} customers present at both dates, {stayed:.1%} are in the same segment and {changed:,} changed
+segment.
+{up_moves:,} moved to a higher-value segment and {down_moves:,} to a lower one. Part of the upward movement is
+mechanical: frequency and spend add up over time. For the customers present at both dates, the median frequency goes
+from {growth.loc['frequency', 'early']:.0f} to {growth.loc['frequency', 'final']:.0f} invoices and the median spend from
+£{growth.loc['monetary', 'early']:,.2f} to £{growth.loc['monetary', 'final']:,.2f}, so the earlier model's segment
+borders are crossed even when behaviour stays the same. {len(new_customers):,} customers appear only after the early
+date; they have no earlier segment and are reported apart
+({', '.join(f'segment {k}: {v}' for k, v in new_by_segment.items())}). {len(gone)} early customers
+are missing at the final date because their net spend fell to zero or below. Agreement between the early model's
+assignment of the final data and the final segments is ARI {agreement:.3f}. Read this as indicative: one six-month
+window only.
+
+## 6. Segment action table
+
+{action_md}
+
+![Segment shares](figures/segment_shares.png)
+
+**Descriptions** (drafted with an AI assistant from aggregated numbers only; only the sentences that passed the check in
+`ai_verification_log.md` are kept):
+
+{chr(10).join(f"- **{seg}. {profiles.loc[seg, 'name']}:** {text}" for seg, text in kept_text.items())}
+
+## 7. Limitations
+
+- The data has no true segments, so the result can only be checked with internal measures, stability and business
+  judgement.
+- One UK-based retailer from December 2010 to December 2011, with some wholesale-like buyers; the segments do not
+  carry over to other businesses.
+- Rows without a customer ID ({no_id_rows / (audit['rows'] - clean_steps[0][1]):.1%} of rows, {uncovered_value:.1%} of
+  positive sales value) are not segmented.
+- There are no demographics, discounts, channels or reasons for purchase, so the descriptions cannot mention them.
+- The segments are descriptive, not causal; no action has been tested, which needs an A/B test.
+- The limit of {MAX_CAMPAIGNS} campaigns is a project assumption.
+- k = {FINAL_K} is stable on average, but the lowest of {N_SUBSAMPLES} subsamples gave an ARI of
+  {chosen['subsample_ari_min']:.3f}.
+- Returns of orders placed before December 2010 lower spend without their purchase in the data.
+- The migration check covers one six-month window and is partly driven by spend and frequency adding up over time.
+
+## 8. Next steps
+
+1. Test each action against a hold-out group (A/B test) before rolling it out.
+2. Refresh the segments monthly with the fitted pipeline and model, and watch the migration table.
+3. Let the sales team review the {unusual.sum()} unusual customers and mark trade accounts.
+4. Add product categories or channel data if they become available, to make the actions more specific.
+"""
+(ROOT / 'segment_report.md').write_text(report, encoding='utf-8')
+print('Saved decision_log.md, ai_verification_log.md and segment_report.md')
+print(f'Run time: {time.time() - start:.1f} seconds')
