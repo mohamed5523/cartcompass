@@ -33,9 +33,25 @@ N_INIT = 10
 STABILITY_SEEDS = [1, 2, 3, 4, 5]
 N_SUBSAMPLES = 20
 SUBSAMPLE_FRAC = 0.8
+HIER_SAMPLE_SIZE = 2000
+TOP_SPENDERS_CHECKED = 20
+DENDROGRAM_LEAVES = 30
 HAND_CHECK_IDS = 'first, median-frequency and highest-frequency customer'
 RFM = ['recency', 'frequency', 'monetary']
 COLORS = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647']
+RECENCY_WORDS = [(2, 'Lapsed'), (0.5, 'Average recency'), (0, 'Recent')]
+FREQ_WORDS = [(4, 'very frequent'), (1.5, 'repeat'), (0.75, 'occasional'), (0, 'mostly one-time')]
+SPEND_WORDS = [(4, 'top spend'), (1.5, 'above-average spend'), (0.75, 'average spend'), (0, 'low spend')]
+ACTIONS = {
+    'Recent, very frequent, top spend':
+        'VIP care: early access to new ranges and a named account contact, no blanket discounts',
+    'Average recency, repeat, above-average spend':
+        'Keep-in-touch: a reminder email with the product ranges they bought before, sent before they go quiet',
+    'Recent, occasional, low spend':
+        'Second-order nurture: a short email series with a small incentive on the next order',
+    'Lapsed, mostly one-time, low spend':
+        'Low-cost win-back: one reactivation email, then a lower mailing frequency if there is no order',
+}
 
 start = time.time()
 OUTPUTS.mkdir(exist_ok=True)
@@ -310,3 +326,98 @@ assert FINAL_K <= MAX_CAMPAIGNS and chosen['smallest_share'] >= MIN_SEGMENT_SHAR
 assert chosen['seed_ari_mean'] >= MIN_MEAN_ARI and chosen['subsample_ari_mean'] >= MIN_MEAN_ARI
 print(f'Chosen k = {FINAL_K}: silhouette {chosen["mean_silhouette"]:.4f}, seed ARI min {chosen["seed_ari_min"]:.4f}, '
       f'subsample ARI min {chosen["subsample_ari_min"]:.4f}, smallest segment {chosen["smallest_share"]:.1%}')
+
+
+# 6. Final segments, profiles and names
+def order_by_spend(frame, labels):
+    # segment 1 is the highest median spend, so the numbering does not depend on the k-means seed
+    order = frame.groupby(labels)['monetary'].median().sort_values(ascending=False).index
+    return pd.Series(labels, index=frame.index).map({old: new for new, old in enumerate(order, start=1)}).to_numpy()
+
+
+def describe_segment(ratio):
+    recency = next(word for limit, word in RECENCY_WORDS if ratio['recency'] >= limit)
+    frequency = next(word for limit, word in FREQ_WORDS if ratio['frequency'] >= limit)
+    spend = next(word for limit, word in SPEND_WORDS if ratio['monetary'] >= limit)
+    return f'{recency}, {frequency}, {spend}'
+
+
+def profile(frame, labels):
+    overall = frame[RFM].median()
+    table = frame.groupby(labels)[RFM].median()
+    table.columns = [f'median_{c}' for c in RFM]
+    table['median_monetary'] = table['median_monetary'].map(lambda v: round(v, 2))
+    table.insert(0, 'customers', pd.Series(labels).value_counts().sort_index().values)
+    table.insert(1, 'share_pct', table['customers'] / len(frame) * 100)
+    for c in RFM:
+        table[f'{c}_vs_overall'] = table[f'median_{c}'] / overall[c]
+    table['name'] = [describe_segment({c: row[f'{c}_vs_overall'] for c in RFM}) for _, row in table.iterrows()]
+    table.index.name = 'segment'
+    return table, overall
+
+
+print('\n=== 6. Final segments ===')
+final_model = fit_kmeans(X, FINAL_K)
+segments = order_by_spend(rfm, final_model.labels_)
+profiles, overall = profile(rfm, segments)
+assert profiles['name'].is_unique and set(profiles['name']) <= set(ACTIONS)
+profiles['action'] = profiles['name'].map(ACTIONS)
+assert profiles['action'].is_unique
+assert profiles['customers'].sum() == len(rfm) and np.isclose(profiles['share_pct'].sum(), 100)
+sil = silhouette_samples(X, segments)
+profiles['mean_silhouette'] = pd.Series(sil).groupby(segments).mean().values
+profiles['negative_silhouette_pct'] = pd.Series(sil < 0).groupby(segments).mean().values * 100
+print('Overall medians:', overall.to_dict())
+print(profiles.drop(columns='action').round(2).to_string())
+direct = rfm.groupby(segments)[RFM].median()
+assert np.allclose(direct.values, profiles[[f'median_{c}' for c in RFM]].values.astype(float), atol=0.005)
+print('Profile medians match a direct calculation on rfm_features.csv for every segment')
+assert profiles['mean_silhouette'].idxmin() == 3 and profiles['negative_silhouette_pct'].idxmax() == 1
+label_to_segment = dict(zip(final_model.labels_, segments))
+second_nearest = pd.Series([label_to_segment[i] for i in np.argsort(final_model.transform(X), axis=1)[:, 1]])
+neighbours = second_nearest.groupby(segments).value_counts(normalize=True).unstack(fill_value=0)
+print('Share of each segment whose second-nearest centre is another segment:')
+print(neighbours.round(3).to_string())
+spread_by_segment = rfm.groupby(segments)[RFM].quantile([0.25, 0.75]).unstack()
+one_invoice_share = (rfm['frequency'] == 1).groupby(segments).mean()
+print('Share of customers with exactly one invoice per segment:', one_invoice_share.round(4).to_dict())
+
+k3 = profile(rfm, order_by_spend(rfm, k_labels[3]))[0]
+k5 = profile(rfm, order_by_spend(rfm, k_labels[5]))[0]
+print('\nk = 3 profile (for the rejection reason):')
+print(k3.drop(columns='name').round(2).to_string())
+print('k = 5 profile:')
+print(k5.drop(columns='name').round(2).to_string())
+
+# 7. Alternative method: Ward hierarchical clustering on a random sample
+print('\n=== 7. Hierarchical clustering on a sample ===')
+sample = np.random.default_rng(SEED).choice(len(X), size=HIER_SAMPLE_SIZE, replace=False)
+ward = AgglomerativeClustering(n_clusters=FINAL_K, linkage='ward').fit(X[sample])
+ward_labels = order_by_spend(rfm.iloc[sample], ward.labels_)
+compare = pd.DataFrame({'kmeans_customers': pd.Series(segments[sample]).value_counts().sort_index(),
+                        'ward_customers': pd.Series(ward_labels).value_counts().sort_index()})
+compare['kmeans_share_pct'] = compare['kmeans_customers'] / HIER_SAMPLE_SIZE * 100
+compare['ward_share_pct'] = compare['ward_customers'] / HIER_SAMPLE_SIZE * 100
+compare['ward_median_monetary'] = rfm.iloc[sample].groupby(ward_labels)['monetary'].median()
+compare['kmeans_median_monetary'] = rfm.iloc[sample].groupby(segments[sample])['monetary'].median()
+ward_ari = adjusted_rand_score(segments[sample], ward_labels)
+ward_sil = silhouette_score(X[sample], ward_labels)
+kmeans_sil_sample = silhouette_score(X[sample], segments[sample])
+top_spenders = rfm.iloc[sample]['monetary'].rank(ascending=False) <= TOP_SPENDERS_CHECKED
+top_in_ward = pd.Series(ward_labels[top_spenders.to_numpy()]).value_counts().to_dict()
+top_in_kmeans = pd.Series(segments[sample][top_spenders.to_numpy()]).value_counts().to_dict()
+print(compare.round(2).to_string())
+print(f'ARI k-means vs Ward on the sample: {ward_ari:.4f} | silhouette on the sample: k-means {kmeans_sil_sample:.4f}, '
+      f'Ward {ward_sil:.4f}')
+print(f'{TOP_SPENDERS_CHECKED} highest spenders of the sample: Ward segments {top_in_ward} | '
+      f'k-means segments {top_in_kmeans}')
+assert top_in_ward == top_in_kmeans == {1: TOP_SPENDERS_CHECKED}
+assert ward_sil < kmeans_sil_sample and 0.4 <= ward_ari < 0.75
+compare.round(6).to_csv(OUTPUTS / 'method_comparison.csv')
+fig, ax = plt.subplots(figsize=(10, 5))
+dendrogram(linkage(X[sample], method='ward'), truncate_mode='lastp', p=DENDROGRAM_LEAVES, ax=ax, color_threshold=0,
+           above_threshold_color=COLORS[0])
+ax.set_title(f'Ward dendrogram on a random sample of {HIER_SAMPLE_SIZE:,} customers (last {DENDROGRAM_LEAVES} merges)')
+ax.set_xlabel('cluster (number of customers in brackets)')
+ax.set_ylabel('Ward merge distance (scaled units)')
+save_figure(fig, 'dendrogram_sample.png')
