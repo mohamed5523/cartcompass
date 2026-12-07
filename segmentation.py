@@ -23,6 +23,7 @@ RAW_FILE = ROOT / 'data' / 'raw' / 'Online Retail.xlsx'
 CSV_COPY = ROOT / 'data' / 'online_retail.csv'
 OUTPUTS = ROOT / 'outputs'
 FIGURES = ROOT / 'figures'
+RFM = ['recency', 'frequency', 'monetary']
 
 start = time.time()
 OUTPUTS.mkdir(exist_ok=True)
@@ -83,3 +84,92 @@ print(f"Invoices starting with C (cancellations): {cancel_rows.sum():,} rows | "
       f"negative quantity: {(raw['Quantity'] < 0).sum():,} rows | "
       f"unit price <= 0: {(raw['UnitPrice'] <= 0).sum():,} rows | other letter prefixes: "
       f"{sorted(raw.loc[raw['InvoiceNo'].str.match(r'^[A-BD-Z]'), 'InvoiceNo'].unique())}")
+
+
+# 2. Cleaning, with one decision-log entry per rule
+def clean(raw):
+    data = raw.copy()
+    data['amount'] = data['Quantity'] * data['UnitPrice']
+    steps = []
+    before = len(data)
+    data = data.drop_duplicates(subset=raw.columns.tolist())
+    steps.append(('Exact duplicate rows', before - len(data)))
+
+    no_id = data['CustomerID'].isna()
+    positive = (data['Quantity'] > 0) & (data['UnitPrice'] > 0)
+    uncovered_value = data.loc[no_id & positive, 'amount'].sum() / data.loc[positive, 'amount'].sum()
+    steps.append(('No customer ID', int(no_id.sum())))
+    data = data[~no_id]
+
+    non_positive_price = data['UnitPrice'] <= 0
+    steps.append(('Unit price zero or below', int(non_positive_price.sum())))
+    invoices_before = data['InvoiceNo'].nunique()
+    data = data[~non_positive_price].copy()
+    invoices_lost = invoices_before - data['InvoiceNo'].nunique()
+    data['CustomerID'] = data['CustomerID'].astype(int)
+    data['is_cancellation'] = data['InvoiceNo'].str.startswith('C')
+    return data, steps, uncovered_value, int(no_id.sum()), invoices_lost
+
+
+def build_rfm(transactions, snapshot):
+    # frequency counts purchase invoices (visits), spend is net of cancellations
+    purchases = transactions[~transactions['is_cancellation']]
+    last_purchase = purchases.groupby('CustomerID')['InvoiceDate'].max().dt.normalize()
+    rfm = pd.DataFrame({'recency': (snapshot - last_purchase).dt.days,
+                        'frequency': purchases.groupby('CustomerID')['InvoiceNo'].nunique()})
+    net = transactions.groupby('CustomerID')['amount'].sum().round(2)
+    rfm = rfm.reindex(net.index)
+    rfm['monetary'] = net
+    keep = rfm['frequency'].notna() & (rfm['monetary'] > 0)
+    dropped = rfm.index[~keep]
+    rfm = rfm[keep].astype({'recency': int, 'frequency': int}).sort_index()
+    rfm.index.name = 'CustomerID'
+    return rfm, dropped
+
+
+print('\n=== 2. Cleaning ===')
+clean_rows, clean_steps, uncovered_value, no_id_rows, invoices_lost = clean(raw)
+snapshot = clean_rows['InvoiceDate'].max().normalize() + pd.Timedelta(days=1)
+rfm, dropped_customers = build_rfm(clean_rows, snapshot)
+dropped_rows = int(clean_rows['CustomerID'].isin(dropped_customers).sum())
+clean_steps.append(('Customers with no purchase invoice or net spend of zero or below', dropped_rows))
+used_rows = int(clean_rows['CustomerID'].isin(rfm.index).sum())
+cancel_used = int(clean_rows.loc[clean_rows['CustomerID'].isin(rfm.index), 'is_cancellation'].sum())
+cleaning = pd.DataFrame(clean_steps, columns=['rule', 'rows_removed'])
+print(cleaning.to_string(index=False))
+assert audit['rows'] - cleaning['rows_removed'].sum() == used_rows
+print(f"Raw rows {audit['rows']:,} - removed {cleaning['rows_removed'].sum():,} = rows used for RFM {used_rows:,} "
+      f"(of which {cancel_used:,} cancellation lines netted against spend)")
+print(f'Share of rows without customer ID: {no_id_rows / (audit["rows"] - clean_steps[0][1]):.2%} | '
+      f'share of positive sales value without customer ID: {uncovered_value:.2%}')
+cancelled_value = -clean_rows.loc[clean_rows['is_cancellation'] & clean_rows['CustomerID'].isin(rfm.index), 'amount'].sum()
+gross_value = clean_rows.loc[~clean_rows['is_cancellation'] & clean_rows['CustomerID'].isin(rfm.index), 'amount'].sum()
+print(f'Cancelled value netted: {cancelled_value:,.2f} of gross purchases {gross_value:,.2f} '
+      f'({cancelled_value / gross_value:.2%})')
+
+log_decision('Data audit', 'Record the raw file before any change',
+             f"{audit['rows']:,} rows, {len(audit['columns'])} columns ({', '.join(audit['columns'])}), invoices from "
+             f"{audit['first_invoice']} to {audit['last_invoice']}, {audit['customers']:,} distinct customer IDs. Missing "
+             f"values: {', '.join(f'{c} {n:,}' for c, n in missing[missing > 0].items())}.", audit['rows'])
+log_decision('Duplicates', 'Remove rows that repeat another row in every column',
+             'An invoice export should not hold the same line twice; keeping them would inflate spend. Trade-off: a '
+             'customer who really scanned the same item twice in one invoice loses one line.', clean_steps[0][1])
+log_decision('Missing customer ID', 'Remove rows with no CustomerID',
+             f'They cannot be assigned to a customer. They are {no_id_rows / (audit["rows"] - clean_steps[0][1]):.1%} of '
+             f'the rows left after removing duplicates and {uncovered_value:.1%} of the positive sales value, which the '
+             'segments do not cover.',
+             clean_steps[1][1])
+log_decision('Price zero or below', 'Remove lines with UnitPrice <= 0',
+             f'Free or adjustment lines carry no spend. Trade-off: {invoices_lost} invoices made only of such lines '
+             'no longer count as visits.', clean_steps[2][1])
+log_decision('Cancellations and returns', 'Keep cancellation lines (InvoiceNo starting with C) only to net them against '
+             'spend; they are never counted as visits',
+             f'Monetary is what the customer kept. The cancelled value is {cancelled_value / gross_value:.1%} of gross '
+             'purchases. Trade-off: a return of an order placed before December 2010 lowers spend without its purchase '
+             'in the data.', f'0 removed, {cancel_used:,} netted')
+log_decision('Customers with no purchase or no net spend', 'Remove customers whose only lines are cancellations or '
+             'whose net spend is zero or below',
+             f'They have no visit or no spend to profile (for example a large order cancelled in full the same day). '
+             f'{len(dropped_customers)} customers.', dropped_rows)
+log_decision('Row reconciliation', 'Raw rows minus removed rows equals the rows used',
+             f"{audit['rows']:,} - {cleaning['rows_removed'].sum():,} = {used_rows:,}", used_rows)
